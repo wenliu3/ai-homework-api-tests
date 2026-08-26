@@ -1,0 +1,7 @@
+requests
+pytest
+allure-pytest
+pymysql
+openpyxl
+jsonpath-ng
+jinja2

@@ -37,6 +37,7 @@ def wait_for_grading(
     token,
     timeout=240,
     interval=2,
+    case_id="",
 ):
     """轮询查询 AI 批改运行状态，直到批改结束。
 
@@ -47,6 +48,7 @@ def wait_for_grading(
         token: 提交作业的学生的 access token
         timeout: 最长等待秒数，默认 240
         interval: 轮询间隔秒数，默认 2
+        case_id: 用例编号，仅用于日志前缀
 
     返回:
         status == "completed" 时的 data（含 runId / intent / status / finalOutput 等）
@@ -56,7 +58,11 @@ def wait_for_grading(
     """
     deadline = time.monotonic() + timeout
     headers = {"Authorization": f"Bearer {token}"}
-    last_data = None
+    last_status = None
+    started = time.monotonic()
+
+    run_id_short = str(run_id)[:8]
+    prefix = f"[{case_id}] " if case_id else ""
 
     while time.monotonic() < deadline:
         resp = session.get(
@@ -64,29 +70,46 @@ def wait_for_grading(
             headers=headers,
             timeout=15,
         )
-        assert resp.status_code == 200, f"状态码异常：{resp.status_code}\n{resp.text}"
+        assert resp.status_code == 200, f"状态码异常：{resp.status_code}"
         body = resp.json()
-        assert body.get("code") == 200, f"业务码异常：{body}"
+        assert body.get("code") == 200, "业务码异常"
 
         data = body["data"]
-        last_data = data
 
         # 防止误查成普通助手任务
         if data.get("intent") != "grading":
-            raise GradingError(f"该运行任务不是 AI 批改任务：{data}")
+            raise GradingError("该运行任务不是 AI 批改任务")
 
         status = data.get("status")
-        logger.info("AI 批改状态：%s（run_id=%s）", status, run_id)
+
+        # 只有状态变化时才输出，避免同一状态重复刷屏
+        if status != last_status:
+            if status != COMPLETED:
+                logger.info(
+                    "%sAI批改状态：%s（run_id=%s）",
+                    prefix,
+                    status,
+                    run_id_short,
+                )
+            last_status = status
 
         if status == COMPLETED:
+            elapsed = time.monotonic() - started
+            logger.info("%sAI批改状态：completed | 耗时%.1f秒", prefix, elapsed)
             return data
+
         if status in {FAILED, CANCELLED}:
-            raise GradingError(f"AI 批改结束但未成功：{data}")
+            message = data.get("message") or data.get("msg") or ""
+            raise GradingError(
+                f"AI 批改结束但未成功：status={status}, "
+                f"message={message}, run_id={run_id_short}"
+            )
+
         if status not in _WAITING:
             raise GradingError(f"未知的批改状态：{status}")
 
         time.sleep(interval)
 
     raise GradingError(
-        f"AI 批改在 {timeout} 秒内未结束，最后状态：{last_data}"
+        f"AI 批改在 {timeout} 秒内未结束，最后状态：{last_status}"
     )

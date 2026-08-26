@@ -8,7 +8,7 @@ from utils.ssl_util import get_ssl_context
 BASE_DIR = Path(__file__).resolve().parent
 
 # Excel接口测试用例
-EXCEL_PATH = (BASE_DIR / "data" / "my_interface.xlsx")
+EXCEL_PATH = (BASE_DIR / "data" / "AI智能作业批改系统-接口自动化测试用例.xlsx")
 BASE_URL = "http://localhost:8000"
 ADMIN = "admin"
 ADMIN_PASSWORD = "admin123"

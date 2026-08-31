@@ -58,6 +58,21 @@ requests_learn/
    pytest
    ```
 
+5. 查看报告（推荐，支持历史趋势图）：
+
+   ```bash
+   allure open reports/allure-report
+   ```
+
+## Allure 报告增强
+
+- **用例列表**：标题为 `[用例编号] 标题`，隐藏 pytest 参数化后缀，不再出现重复的 `'submit_2'`；
+- **Suites 页**：按 `Epic > 模块(feature) > 子功能(story)` 三级分组，与 Behaviors 页一致；
+- **用例详情**：描述区展示「方法徽章 + 接口路径 + 用例编号 + 校验表达式」卡片，步骤带图标便于快速定位；
+- **响应摘要**：格式化 JSON，包含接口、HTTP 状态码、业务 code、message 与耗时；
+- **AI 批改结果**：独立 HTML 卡片附件，含分数环形图（≥80 绿 / ≥60 橙 / 其余红）、批改模型徽章、总体评语与分项评分进度条表格；另附 AI 结构化原始结果 JSON 供排查；
+- **Overview 页**：`run.py` 自动写入 `environment.properties`（BaseURL、Python 版本、平台）与 `executor.json`（构建名/时间），并携带上一次报告的 `history` 生成跨次执行的趋势图（Trend）。
+
 ## 测试用例格式（Excel 数据驱动）
 
 用例保存在 `data/my_interface.xlsx` 中，每行一个用例，关键列：

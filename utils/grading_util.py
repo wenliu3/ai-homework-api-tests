@@ -10,8 +10,11 @@
       - 必须使用提交作业的学生的 token，该接口按运行任务所属用户查询；
       - 查询结果要校验 data.intent == "grading"，防止误查成普通助手任务。
 """
+import json
 import logging
 import time
+
+import allure
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +31,41 @@ _DONE = {COMPLETED, FAILED, CANCELLED}
 
 class GradingError(RuntimeError):
     """AI 批改异常结束、超时或查到的不是批改任务。"""
+
+
+def _mask_sensitive(value):
+    """递归脱敏 dict / list 中的敏感字段，避免 Token、密钥进入日志与报告。"""
+    sensitive = ("token", "key", "secret", "password", "authorization")
+    if isinstance(value, dict):
+        return {
+            k: ("***" if any(s in str(k).lower() for s in sensitive) else _mask_sensitive(v))
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_mask_sensitive(v) for v in value]
+    return value
+
+
+def _truncate(text, limit):
+    text = str(text)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _attach_failure_detail(data, prefix=""):
+    """批改失败时把完整 data 写入日志与 Allure，便于定位服务端原因。"""
+    try:
+        detail = json.dumps(_mask_sensitive(data), ensure_ascii=False, indent=2)
+    except (TypeError, ValueError):
+        detail = str(data)
+    logger.error("%sAI批改失败详情：%s", prefix, _truncate(detail, 4000))
+    try:
+        allure.attach(
+            detail,
+            name="AI批改失败详情",
+            attachment_type=allure.attachment_type.JSON,
+        )
+    except Exception:  # allure 异常不应阻断测试主流程
+        pass
 
 
 def wait_for_grading(
@@ -99,9 +137,21 @@ def wait_for_grading(
             return data
 
         if status in {FAILED, CANCELLED}:
-            message = data.get("message") or data.get("msg") or ""
+            # 失败详情可能藏在 errorCode / finalOutput / steps 中，而 message 常为空
+            error_code = data.get("errorCode") or data.get("error_code") or ""
+            final_output = data.get("finalOutput") or data.get("final_output") or ""
+            if isinstance(final_output, (dict, list)):
+                final_output = json.dumps(final_output, ensure_ascii=False)
+            message = (
+                data.get("message")
+                or data.get("msg")
+                or error_code
+                or _truncate(final_output, 300)
+                or ""
+            )
+            _attach_failure_detail(data, prefix)
             raise GradingError(
-                f"AI 批改结束但未成功：status={status}, "
+                f"AI 批改结束但未成功：status={status}, errorCode={error_code}, "
                 f"message={message}, run_id={run_id_short}"
             )
 

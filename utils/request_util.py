@@ -13,6 +13,7 @@ import requests
 from jinja2 import StrictUndefined, Template
 
 import config
+from utils.allure_util import attach_ai_review_raw, attach_ai_run, attach_grading_result
 from utils.check_util import check_jsonpath
 from utils.extractor import json_extractor, sql_extractor
 from utils.file_util import build_files
@@ -141,7 +142,7 @@ class ApiExecutor:
         resp = None
         try:
             # 1. 发送请求
-            with allure.step(f"发送请求：{method} {rendered_path}"):
+            with allure.step(f"📨 发送请求：{method} {rendered_path}"):
                 logger.info("[%s] %s %s", case_id, method, rendered_path)
                 resp = self.session.request(method, url, **kwargs)
 
@@ -153,7 +154,7 @@ class ApiExecutor:
             # 2. 校验响应
             check, expected = case.get("check"), case.get("expected")
             if check:
-                with allure.step(f"校验响应：{check} == {expected}"):
+                with allure.step(f"✅ 校验响应：{check} == {expected}"):
                     try:
                         resp_json = resp.json()
                     except (ValueError, json.JSONDecodeError):
@@ -166,7 +167,7 @@ class ApiExecutor:
                             f"{check} 实际 {matches}，预期 {expected}"
                         )
             elif expected is not None:
-                with allure.step(f"校验响应：响应包含 {expected}"):
+                with allure.step(f"✅ 校验响应：响应包含 {expected}"):
                     if str(expected) not in resp.text:
                         self._attach_failure_response(resp)
                         assert str(expected) in resp.text, (
@@ -176,35 +177,52 @@ class ApiExecutor:
             # 3. JSON 提取变量
             if case.get("jsonExData"):
                 json_var_names = self._parse_var_names(case["jsonExData"])
-                with allure.step(f"提取变量：{'、'.join(json_var_names)}"):
+                with allure.step(f"📥 提取变量：{'、'.join(json_var_names)}"):
                     try:
                         json_extractor(resp, case["jsonExData"], self.context, case_id=case_id)
                     except Exception:
                         self._attach_failure_response(resp)
                         raise
 
-            # 4. 等待 AI 批改完成
+            # 4. 等待 AI 批改完成（接住返回值，批改结果稍后展示）
+            grading_run = None
+            token = None
             if case.get("jsonExData") and "grading_run_id" in str(case["jsonExData"]):
                 run_id = self.context.data.get("grading_run_id")
                 token = self.context.data.get("student_token")
                 if run_id and token:
-                    with allure.step("等待AI批改完成"):
-                        wait_for_grading(
+                    with allure.step("⏳ 等待AI批改完成"):
+                        grading_run = wait_for_grading(
                             self.session, self.base_url, run_id, token, case_id=case_id
                         )
 
             # 5. SQL 提取变量
             if case.get("sqlExData"):
                 sql_var_names = self._parse_var_names(case["sqlExData"])
-                with allure.step(f"SQL提取变量：{'、'.join(sql_var_names)}"):
+                with allure.step(f"💾 SQL提取变量：{'、'.join(sql_var_names)}"):
                     try:
                         sql_extractor(case["sqlExData"], self.context, case_id=case_id)
                     except Exception:
                         self._attach_failure_response(resp)
                         raise
 
-            # 成功用例：只添加一个简短的响应摘要附件，不添加完整响应
-            self._attach_success_summary(resp.status_code, code, message, elapsed_ms)
+            # 6. 批改完成后，再查一次提交详情，取出真正的 AI 评分结果
+            ai_review = None
+            ai_model_type = None
+            if grading_run:
+                ai_review, ai_model_type = self._fetch_ai_review(kwargs, token, case_id)
+
+            # 成功用例：响应摘要 + AI 关键业务结果
+            self._attach_success_summary(method, rendered_path, status_code, code, message, elapsed_ms)
+
+            if grading_run:
+                attach_ai_run(grading_run)
+
+            if ai_review:
+                attach_grading_result(ai_review, model_type=ai_model_type)
+                attach_ai_review_raw(ai_review)
+
+            self._attach_ai_result_if_present(resp)
 
             return resp
 
@@ -236,18 +254,122 @@ class ApiExecutor:
         parts.append(f"{elapsed_ms}ms")
         logger.info(" | ".join(parts))
 
-    def _attach_success_summary(self, status_code, code, message, elapsed_ms):
+    def _attach_success_summary(self, method, path, status_code, code, message, elapsed_ms):
         summary = {
+            "接口": f"{method} {path}",
             "HTTP状态码": status_code,
             "业务code": code,
             "message": _truncate(message, 100),
             "耗时ms": elapsed_ms,
         }
         allure.attach(
-            json.dumps(summary, ensure_ascii=False),
-            name="响应摘要",
+            json.dumps(summary, ensure_ascii=False, indent=2),
+            name="📋 响应摘要",
             attachment_type=allure.attachment_type.JSON,
         )
+
+    def _fetch_ai_review(self, kwargs, token, case_id=""):
+        """批改完成后查询提交详情，校验并返回 data.aiReview。
+
+        真正值得展示的批改结果不在 runs/{run_id} 的 finalOutput（只有
+        “批改完成”），而在 GET /api/students/submissions/my/{assignment_id}
+        的 data.aiReview。这里通过提交请求里的 assignmentId 反查该接口。
+        """
+        assignment_id = (
+            (kwargs.get("json") or {}).get("assignmentId")
+            or self.context.data.get("assignment_id")
+        )
+        if not assignment_id:
+            return None
+
+        with allure.step("🧠 获取AI批改结果"):
+            review_resp = self.session.get(
+                f"{self.base_url}/api/students/submissions/my/{assignment_id}",
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=15,
+            )
+            if review_resp.status_code != 200:
+                self._attach_failure_response(review_resp)
+                assert review_resp.status_code == 200, (
+                    f"查询提交详情失败：HTTP {review_resp.status_code}"
+                )
+            try:
+                review_body = review_resp.json()
+            except (ValueError, json.JSONDecodeError):
+                self._attach_failure_response(review_resp)
+                raise
+
+            if review_body.get("code") != 200:
+                self._attach_failure_response(review_resp)
+                assert review_body.get("code") == 200, (
+                    f"查询提交详情业务码异常：{review_body.get('code')}"
+                )
+
+            data = review_body.get("data") or {}
+            ai_review = data.get("aiReview")
+            if ai_review is None:
+                self._attach_failure_response(review_resp)
+                assert ai_review is not None, "AI 批改结果尚未写回提交详情，无法获取评分"
+
+            self._assert_ai_review(ai_review)
+
+            model_type = self._extract_model_type(data)
+            return ai_review, model_type
+
+    @staticmethod
+    def _assert_ai_review(ai_review):
+        """校验 AI 批改结果真正可用：分数合法、评语存在、分项评分合法。"""
+        score = ai_review.get("score")
+        assert isinstance(score, (int, float)), f"AI 批改缺少有效分数：{score!r}"
+        assert 0 <= score <= 100, f"AI 批改分数越界：{score}"
+        assert ai_review.get("content"), "AI 批改缺少总体评语"
+
+        for item in ai_review.get("items") or []:
+            title = item.get("title") or ""
+            item_score = item.get("score")
+            max_score = item.get("maxScore")
+            assert isinstance(item_score, (int, float)), f"评分项「{title}」缺少得分"
+            assert isinstance(max_score, (int, float)), f"评分项「{title}」缺少满分"
+            assert item_score <= max_score, (
+                f"评分项「{title}」得分 {item_score} 超过满分 {max_score}"
+            )
+            assert item.get("feedback"), f"评分项「{title}」缺少评语"
+
+    @staticmethod
+    def _extract_model_type(data):
+        """从提交详情响应提取批改模型类型：data.assignment.aiRule.modelType。"""
+        assignment = data.get("assignment") or {}
+        ai_rule = assignment.get("aiRule") or {}
+        if isinstance(ai_rule, dict):
+            return ai_rule.get("modelType") or ai_rule.get("model_type")
+        return None
+
+    def _attach_ai_result_if_present(self, resp):
+        """自动识别响应中的 AI 关键业务结果并展示，无需用例配置。
+
+        规则：
+          - data.aiReview 存在（如学生查看提交详情）→ 展示 AI 批改结果；
+          - data.runId / data.intent 存在（如查询助手运行）→ 展示 AI 运行信息。
+        """
+        try:
+            body = resp.json()
+        except (ValueError, json.JSONDecodeError):
+            return
+        if not isinstance(body, dict):
+            return
+
+        data = body.get("data")
+        if not isinstance(data, dict):
+            return
+
+        ai_review = data.get("aiReview")
+        if isinstance(ai_review, dict) and ai_review:
+            attach_grading_result(ai_review, model_type=self._extract_model_type(data))
+            attach_ai_review_raw(ai_review)
+            return
+
+        if data.get("runId") or data.get("intent"):
+            attach_ai_run(data)
 
     def _attach_failure_response(self, resp):
         """断言/解析/提取失败时，附加脱敏后的失败响应，最多保留 5000 字符。"""

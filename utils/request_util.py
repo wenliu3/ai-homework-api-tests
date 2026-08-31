@@ -213,7 +213,7 @@ class ApiExecutor:
                 ai_review, ai_model_type = self._fetch_ai_review(kwargs, token, case_id)
 
             # 成功用例：响应摘要 + AI 关键业务结果
-            self._attach_success_summary(method, rendered_path, status_code, code, message, elapsed_ms)
+            self._attach_success_summary(method, rendered_path, resp.status_code, code, message, elapsed_ms)
 
             if grading_run:
                 attach_ai_run(grading_run)
